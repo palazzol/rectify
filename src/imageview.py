@@ -6,6 +6,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtWidgets import QGraphicsView, QGraphicsScene, QGraphicsPixmapItem
 from typing import cast
 
+import math
+
 import numpy as np
 
 from undoredo import undoContext, UndoContext
@@ -21,6 +23,7 @@ SCALE_FACTOR = 1.25
 GRID_X_COLOR = QtGui.QColor(0, 220, 255)    # lines of constant target X
 GRID_Y_COLOR = QtGui.QColor(255, 160, 0)    # lines of constant target Y
 GRID_LINE_WIDTH = 1                         # screen pixels
+MAX_FULL_GRID_LINES = 1000                  # per axis, for the full grid (F)
 # Error arrows: from each marker toward where the fit says it should be.
 # They are drawn in screen pixels (constant size at any zoom), magnified:
 # each image pixel of error is ERROR_ARROW_GAIN screen pixels of arrow.
@@ -134,6 +137,8 @@ class ImageView(QGraphicsView):
         # Lines through the marker targets, mapped back onto the image
         self._gridLines: list[QtWidgets.QGraphicsLineItem] = []
         self._gridVisible = True
+        # While set (F held down), draw every whole target unit instead
+        self._fullGrid = False
         # Arrows from each marker toward where the fit says it should be
         self._errorArrows: list[QtWidgets.QGraphicsItem] = []
         self._errorsVisible = True
@@ -506,7 +511,40 @@ class ImageView(QGraphicsView):
     def setGridVisible(self, visible: bool) -> None:
         self._gridVisible = visible
         for line in self._gridLines:
-            line.setVisible(visible)
+            line.setVisible(self._gridShown())
+
+    # The full grid is shown even when G has turned the grid lines off
+    def _gridShown(self) -> bool:
+        return self._gridVisible or self._fullGrid
+
+    def fullGrid(self) -> bool:
+        return self._fullGrid
+
+    # Show a line at every whole target unit across the photo (True), or
+    # only the lines through the marker targets (False)
+    def setFullGrid(self, full: bool) -> None:
+        if full != self._fullGrid:
+            self._fullGrid = full
+            self._rebuildGridLines()
+
+    # Whole target values whose lines cross the photo, for the full grid.
+    # Returns (xs, ys), or None if the photo reaches the horizon or the grid
+    # would have too many lines to draw.
+    def _fullGridValues(self, T: np.ndarray, rect: QtCore.QRectF) -> tuple[list[float], list[float]] | None:
+        corners = np.array([[rect.left(), rect.right(), rect.right(), rect.left()],
+                            [rect.top(), rect.top(), rect.bottom(), rect.bottom()],
+                            [1, 1, 1, 1]])
+        p = T @ corners
+        if np.any(p[2] <= 0):
+            return None
+        # Without the horizon the photo maps to a convex quad, so the target
+        # extents are at its corners
+        tx, ty = p[0] / p[2], p[1] / p[2]
+        xs = range(math.ceil(tx.min()), math.floor(tx.max()) + 1)
+        ys = range(math.ceil(ty.min()), math.floor(ty.max()) + 1)
+        if len(xs) > MAX_FULL_GRID_LINES or len(ys) > MAX_FULL_GRID_LINES:
+            return None
+        return [float(x) for x in xs], [float(y) for y in ys]
 
     def _rebuildGridLines(self) -> None:
         for line in self._gridLines:
@@ -516,8 +554,14 @@ class ImageView(QGraphicsView):
         if T is None or not self.hasPhoto():
             return
         rect = QtCore.QRectF(self._photo.pixmap().rect())
-        xs = sorted({x for m in self.markerlist if (x := m.targetX()) is not None})
-        ys = sorted({y for m in self.markerlist if (y := m.targetY()) is not None})
+        full = self._fullGridValues(T, rect) if self._fullGrid else None
+        if full is not None:
+            xs, ys = full
+        else:
+            if self._fullGrid:
+                self.statusbar.showMessage("Full grid: too many lines to draw")
+            xs = sorted({x for m in self.markerlist if (x := m.targetX()) is not None})
+            ys = sorted({y for m in self.markerlist if (y := m.targetY()) is not None})
         # A homography maps lines to lines. Target X = c is the set of image
         # points p (homogeneous) with T[0]·p = c * T[2]·p, i.e. the image line
         # (T[0] - c*T[2])·p = 0. Likewise for Y with T[1].
@@ -533,7 +577,7 @@ class ImageView(QGraphicsView):
             item = QtWidgets.QGraphicsLineItem(QtCore.QLineF(*segment))
             item.setPen(pen)
             item.setZValue(GRID_Z)
-            item.setVisible(self._gridVisible)
+            item.setVisible(self._gridShown())
             self._scene.addItem(item)
             self._gridLines.append(item)
 

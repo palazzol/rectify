@@ -60,8 +60,29 @@ class MainWindow(QtWidgets.QMainWindow):
         self._imageData = b''
         self._projectPath: str | None = None
 
+    @staticmethod
+    def _isFullGridKey(event: QtGui.QKeyEvent) -> bool:
+        # f or F, ignoring the press/release pairs that auto-repeat sends
+        return (event.key() == QtCore.Qt.Key.Key_F and not event.isAutoRepeat() and
+                event.modifiers() in (QtCore.Qt.KeyboardModifier.NoModifier, QtCore.Qt.KeyboardModifier.ShiftModifier))
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        if self._isFullGridKey(event):
+            # Show the full grid while F is held down
+            self.viewer.setFullGrid(True)
+        else:
+            super().keyPressEvent(event)
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        # If the window loses focus while F is held, its release never arrives
+        if event.type() == QtCore.QEvent.Type.ActivationChange and not self.isActiveWindow():
+            self.viewer.setFullGrid(False)
+        super().changeEvent(event)
+
     def keyReleaseEvent(self, event: QtGui.QKeyEvent) -> None:
-        if event.key() == QtCore.Qt.Key.Key_M and event.modifiers() == QtCore.Qt.KeyboardModifier.NoModifier:
+        if self._isFullGridKey(event):
+            self.viewer.setFullGrid(False)
+        elif event.key() == QtCore.Qt.Key.Key_M and event.modifiers() == QtCore.Qt.KeyboardModifier.NoModifier:
             self.viewer.createMarkerAtCursor()
         #elif event.key() == QtCore.Qt.Key.Key_D and event.modifiers() == QtCore.Qt.KeyboardModifier.NoModifier:
         #    print('TBD - Delete Marker')
