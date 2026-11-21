@@ -17,6 +17,94 @@ from solver3 import NLLSSolver
 
 SCALE_FACTOR = 1.25
 
+# Grid lines drawn through the marker targets, mapped back onto the image
+GRID_X_COLOR = QtGui.QColor(0, 220, 255)    # lines of constant target X
+GRID_Y_COLOR = QtGui.QColor(255, 160, 0)    # lines of constant target Y
+GRID_LINE_WIDTH = 1                         # screen pixels
+# Error arrows: from each marker toward where the fit says it should be.
+# They are drawn in screen pixels (constant size at any zoom), magnified:
+# each image pixel of error is ERROR_ARROW_GAIN screen pixels of arrow.
+ERROR_COLOR = QtGui.QColor(255, 40, 200)
+ERROR_ARROW_GAIN = 50.0
+ERROR_ARROW_WIDTH = 2                       # screen pixels
+ERROR_HEAD = 8.0                            # arrowhead length, screen pixels
+ERROR_MIN_PX = 0.05                         # smaller errors are not drawn
+# Stacking: photo (0) < grid lines < markers < error arrows
+GRID_Z = 1
+MARKER_Z = 2
+ERROR_Z = 3
+
+# An arrow from (0, 0) along v (screen pixels), with a text label at its tip.
+# It ignores the view transform, so it keeps its size when zooming.
+def _errorArrow(v: np.ndarray, label: str) -> QtWidgets.QGraphicsItem:
+    length = float(np.hypot(*v))
+    u = v / length
+    tip = QtCore.QPointF(*v)
+    path = QtGui.QPainterPath(QtCore.QPointF(0, 0))
+    path.lineTo(tip)
+    head = min(ERROR_HEAD, length)
+    for side in (1, -1):
+        # Arrowhead barbs, 25 degrees either side of the shaft
+        c, s = np.cos(np.radians(25)), side * np.sin(np.radians(25))
+        back = np.array([-(u[0] * c - u[1] * s), -(u[0] * s + u[1] * c)]) * head
+        path.moveTo(tip)
+        path.lineTo(tip + QtCore.QPointF(*back))
+    pen = QtGui.QPen(ERROR_COLOR, ERROR_ARROW_WIDTH)
+    pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+    arrow = QtWidgets.QGraphicsPathItem(path)
+    arrow.setPen(pen)
+    arrow.setFlag(QtWidgets.QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+    arrow.setAcceptedMouseButtons(QtCore.Qt.MouseButton.NoButton)
+    # Label on a dark box, so it reads against a busy photo
+    box = QtWidgets.QGraphicsRectItem(arrow)
+    box.setBrush(QtGui.QColor(0, 0, 0, 170))
+    box.setPen(QtGui.QPen(QtCore.Qt.PenStyle.NoPen))
+    text = QtWidgets.QGraphicsSimpleTextItem(label, box)
+    text.setBrush(ERROR_COLOR)
+    font = text.font()
+    font.setBold(True)
+    text.setFont(font)
+    pad = 2.0
+    r = text.boundingRect().adjusted(-pad, -pad, pad, pad)
+    box.setRect(r)
+    # Put the label just beyond the tip, on the side the arrow points to
+    gap = 4.0
+    box.setPos(tip.x() + u[0] * gap - r.left() - (r.width() if u[0] < 0 else 0),
+               tip.y() + u[1] * gap - r.top() - (r.height() if u[1] < 0 else 0))
+    return arrow
+
+# Clip the image line l·(x, y, 1) = 0 to rect, keeping only the part in front
+# of the horizon (w·(x, y, 1) > 0, where w is the transform's last row).
+# Returns (x1, y1, x2, y2), or None if no part of the line is visible.
+def _clipLine(l: np.ndarray, w: np.ndarray,
+              rect: QtCore.QRectF) -> tuple[float, float, float, float] | None:
+    a, b, c = l
+    norm = np.hypot(a, b)
+    if norm == 0:
+        return None
+    # Parametrize the line: a point on it plus t times its direction
+    p0 = np.array([-a * c, -b * c]) / norm**2
+    d = np.array([-b, a]) / norm
+    tmin, tmax = -np.inf, np.inf
+    # Each constraint is k0 + k1*t >= 0
+    bounds = [
+        (p0[0] - rect.left(), d[0]), (rect.right() - p0[0], -d[0]),
+        (p0[1] - rect.top(), d[1]), (rect.bottom() - p0[1], -d[1]),
+        (w[0] * p0[0] + w[1] * p0[1] + w[2], w[0] * d[0] + w[1] * d[1]),
+    ]
+    for k0, k1 in bounds:
+        if abs(k1) < 1e-15:
+            if k0 < 0:
+                return None
+        elif k1 > 0:
+            tmin = max(tmin, -k0 / k1)
+        else:
+            tmax = min(tmax, -k0 / k1)
+    if not (tmin < tmax) or not np.isfinite(tmin) or not np.isfinite(tmax):
+        return None
+    p1, p2 = p0 + tmin * d, p0 + tmax * d
+    return float(p1[0]), float(p1[1]), float(p2[0]), float(p2[1])
+
 class ImageView(QGraphicsView):
     coordinatesChanged = QtCore.Signal(QtCore.QPointF)
 
@@ -41,9 +129,25 @@ class ImageView(QGraphicsView):
         #self._scene.selectionChanged.connect(self.handleSelectionChange)
         self.markerlist: list[Marker] = []
 
+        # Latest solved transform (image -> target coordinates), or None
+        self._transform: np.ndarray | None = None
+        # Lines through the marker targets, mapped back onto the image
+        self._gridLines: list[QtWidgets.QGraphicsLineItem] = []
+        self._gridVisible = True
+        # Arrows from each marker toward where the fit says it should be
+        self._errorArrows: list[QtWidgets.QGraphicsItem] = []
+        self._errorsVisible = True
+        # Re-solve once control returns to the event loop, so a burst of
+        # changes (loading a project, an undo group) is solved only once
+        self._solveTimer = QtCore.QTimer(self)
+        self._solveTimer.setSingleShot(True)
+        self._solveTimer.setInterval(0)
+        self._solveTimer.timeout.connect(self.updateSolution)
+
     def contextMenuEvent(self, event: QtGui.QContextMenuEvent) -> None:
         if self._photo.isUnderMouse():
-            if len(self.items(QtCore.QRect(event.x(), event.y(), 1, 1))) > 1: # TBD need to ignore the image item!
+            # Let a marker under the cursor show its own menu
+            if any(isinstance(item, Marker) for item in self.items(QtCore.QRect(event.x(), event.y(), 1, 1))):
                 super().contextMenuEvent(event) # Handle Items first
             else:
                 context_menu = QtWidgets.QMenu(self)
@@ -84,9 +188,11 @@ class ImageView(QGraphicsView):
     def _addMarker(self, point: QtCore.QPointF, mid: int | None = None,
                    target_x: float | None = None, target_y: float | None = None) -> Marker:
         marker = Marker(self, point, mid, target_x, target_y)
+        marker.setZValue(MARKER_Z)
         self._scene.addItem(marker)
         self.markerlist.append(marker)
         marker.update()
+        self.markersChanged()
         return marker
 
     # Not undoable - used when loading a project or a new image
@@ -94,6 +200,7 @@ class ImageView(QGraphicsView):
         for marker in self.markerlist:
             self._scene.removeItem(marker)
         self.markerlist.clear()
+        self.markersChanged()
 
     # Not undoable - used when loading a project
     def setMarkers(self, markers: list[MarkerData]) -> None:
@@ -111,6 +218,7 @@ class ImageView(QGraphicsView):
         target_x,target_y = marker.targetX(),marker.targetY()
         self.markerlist.remove(marker)
         self._scene.removeItem(marker)
+        self.markersChanged()
         #print(f'Deleted marker id={id}')
         uctx.recordAction(self.createMarker, uctx, pos, mid, target_x, target_y)
 
@@ -185,6 +293,8 @@ class ImageView(QGraphicsView):
         if not (self.zoomPinned() and self.hasPhoto()):
             self._zoom = 0
         self.resetView(SCALE_FACTOR ** self._zoom)
+        # The grid lines are clipped to the photo
+        self.markersChanged()
 
     def zoomLevel(self) -> float:
         return self._zoom
@@ -251,20 +361,24 @@ class ImageView(QGraphicsView):
                 old_pos = new_pos - delta_pos
                 marker = cast(Marker, item)
                 uctx.recordAction(self.moveMarker, uctx, marker.mid, old_pos)
+        # The markers were already moved by dragging
+        self.markersChanged()
         self.statusbar.showMessage("Move Selection")
-    
+
     def moveMarker(self, uctx: UndoContext, mid, pos: QtCore.QPointF) -> None:
         item = self.getItemById(mid)
         old_pos = item.pos()
         uctx.recordAction(self.moveMarker, uctx, mid, old_pos)
         item.setPos(pos)
-    
+        self.markersChanged()
+
     def setMarkerTargets(self, uctx: UndoContext, mid: int,
                          target_x: float | None, target_y: float | None) -> None:
         marker = self.getItemById(mid)
         uctx.recordAction(self.setMarkerTargets, uctx, mid, marker.targetX(), marker.targetY())
         marker.setTargetX(target_x)
         marker.setTargetY(target_y)
+        self.markersChanged()
 
     def markerAtCursor(self) -> Marker | None:
         viewpos = self.mapFromGlobal(QtGui.QCursor.pos())
@@ -294,27 +408,134 @@ class ImageView(QGraphicsView):
     MIN_SOLVE_CONSTRAINTS = 8
 
     # Solve for the transformation matrix, using every marker's
-    # target X and Y (where set) as constraints. The solver prints the result.
-    # Returns the matrix, or None (with a status message) if it can't be computed.
-    def solveTransform(self) -> np.ndarray | None:
+    # target X and Y (where set) as constraints.
+    # Returns (matrix or None, status message).
+    def _computeTransform(self, verbose: bool) -> tuple[np.ndarray | None, str]:
         solver = NLLSSolver()
         for marker in self.markerlist:
             pos = marker.pos()
             if (target_x := marker.targetX()) is not None:
-                solver.CreateXConstraint(pos.x(), pos.y(), target_x)
+                solver.CreateXConstraint(pos.x(), pos.y(), target_x, emit=False)
             if (target_y := marker.targetY()) is not None:
-                solver.CreateYConstraint(pos.x(), pos.y(), target_y)
+                solver.CreateYConstraint(pos.x(), pos.y(), target_y, emit=False)
         count = len(solver.xconstraints) + len(solver.yconstraints)
         if count < self.MIN_SOLVE_CONSTRAINTS:
-            self.statusbar.showMessage(
-                f"Solve: {count} target values set, at least {self.MIN_SOLVE_CONSTRAINTS} are needed")
-            return None
-        T = solver.ComputeSolution()
+            return None, f"Solve: {count} target values set, at least {self.MIN_SOLVE_CONSTRAINTS} are needed"
+        T = solver.ComputeSolution(verbose=verbose)
         if not np.all(np.isfinite(T)):
-            self.statusbar.showMessage("Solve: no valid solution")
-            return None
-        self.statusbar.showMessage(f"Solved with {count} constraints")
+            return None, "Solve: no valid solution"
+        return T, f"Solved with {count} constraints"
+
+    # Solve, printing the result and showing a status message (used by S).
+    # Returns the matrix, or None if it can't be computed.
+    def solveTransform(self) -> np.ndarray | None:
+        T, msg = self._computeTransform(verbose=True)
+        self.statusbar.showMessage(msg)
+        self._setTransform(T)
         return T
+
+    # Call after any change to the markers: re-solves on the next event loop pass
+    def markersChanged(self) -> None:
+        self._solveTimer.start()
+
+    # Re-solve quietly and redraw the grid lines
+    def updateSolution(self) -> None:
+        self._solveTimer.stop()
+        T, _ = self._computeTransform(verbose=False)
+        self._setTransform(T)
+
+    def _setTransform(self, T: np.ndarray | None) -> None:
+        self._transform = T
+        self._rebuildGridLines()
+        self._rebuildErrorArrows()
+
+    def errorsVisible(self) -> bool:
+        return self._errorsVisible
+
+    def setErrorsVisible(self, visible: bool) -> None:
+        self._errorsVisible = visible
+        for item in self._errorArrows:
+            item.setVisible(visible)
+
+    # Where the fit says each marker should be, in image coordinates.
+    # With both targets set, that is the image point mapping to (target X,
+    # target Y): where the marker's two grid lines cross. With one target,
+    # it is the nearest point on that target's grid line.
+    # Returns [(marker, error vector (dx, dy) in image pixels)].
+    def markerErrors(self) -> list[tuple[Marker, np.ndarray]]:
+        T = self._transform
+        if T is None:
+            return []
+        errors = []
+        for m in self.markerlist:
+            p = np.array([m.pos().x(), m.pos().y()])
+            tx, ty = m.targetX(), m.targetY()
+            if tx is not None and ty is not None:
+                q = np.linalg.solve(T, [tx, ty, 1.0])
+                if q[2] == 0:
+                    continue
+                fitted = q[:2] / q[2]
+            elif tx is not None or ty is not None:
+                l = T[0] - tx * T[2] if tx is not None else T[1] - ty * T[2]
+                n = l[:2]
+                # Foot of the perpendicular from p to the line l·(x, y, 1) = 0
+                fitted = p - (n @ p + l[2]) / (n @ n) * n
+            else:
+                continue
+            errors.append((m, fitted - p))
+        return errors
+
+    def _rebuildErrorArrows(self) -> None:
+        for item in self._errorArrows:
+            self._scene.removeItem(item)
+        self._errorArrows.clear()
+        for m, err in self.markerErrors():
+            size = float(np.hypot(*err))
+            if size < ERROR_MIN_PX:
+                continue
+            item = _errorArrow(err * ERROR_ARROW_GAIN, f"{size:.1f} px")
+            item.setPos(m.pos())
+            item.setZValue(ERROR_Z)
+            item.setVisible(self._errorsVisible)
+            self._scene.addItem(item)
+            self._errorArrows.append(item)
+
+    def gridVisible(self) -> bool:
+        return self._gridVisible
+
+    def setGridVisible(self, visible: bool) -> None:
+        self._gridVisible = visible
+        for line in self._gridLines:
+            line.setVisible(visible)
+
+    def _rebuildGridLines(self) -> None:
+        for line in self._gridLines:
+            self._scene.removeItem(line)
+        self._gridLines.clear()
+        T = self._transform
+        if T is None or not self.hasPhoto():
+            return
+        rect = QtCore.QRectF(self._photo.pixmap().rect())
+        xs = sorted({x for m in self.markerlist if (x := m.targetX()) is not None})
+        ys = sorted({y for m in self.markerlist if (y := m.targetY()) is not None})
+        # A homography maps lines to lines. Target X = c is the set of image
+        # points p (homogeneous) with T[0]·p = c * T[2]·p, i.e. the image line
+        # (T[0] - c*T[2])·p = 0. Likewise for Y with T[1].
+        lines = [(T[0] - c * T[2], GRID_X_COLOR) for c in xs] + \
+                [(T[1] - c * T[2], GRID_Y_COLOR) for c in ys]
+        for l, color in lines:
+            segment = _clipLine(l, T[2], rect)
+            if segment is None:
+                continue
+            pen = QtGui.QPen(color)
+            pen.setCosmetic(True)  # constant on-screen width at any zoom
+            pen.setWidth(GRID_LINE_WIDTH)
+            item = QtWidgets.QGraphicsLineItem(QtCore.QLineF(*segment))
+            item.setPen(pen)
+            item.setZValue(GRID_Z)
+            item.setVisible(self._gridVisible)
+            self._scene.addItem(item)
+            self._gridLines.append(item)
 
     def photoImage(self) -> QtGui.QImage:
         return self._photo.pixmap().toImage()

@@ -152,7 +152,7 @@ class NLLSSolver(QtCore.QObject):
             i += 1
         return r
     
-    def ComputeSolution(self):
+    def ComputeSolution(self, verbose=True):
         # m = number of rows, number of constraints
         self.m = len(self.xconstraints) + len(self.yconstraints)
         # n = number of params of the homography = 8
@@ -162,10 +162,10 @@ class NLLSSolver(QtCore.QObject):
         
         x = res.x
         r = res.fun
-        print(f'r={r}')
-
-        print('NL Least Squares Solution:')
-        print(f'x=\n{x}')
+        if verbose:
+            print(f'r={r}')
+            print('NL Least Squares Solution:')
+            print(f'x=\n{x}')
 
         # Compute transformation matrix
         # From image coordinates to new image coordinates
@@ -179,5 +179,6 @@ class NLLSSolver(QtCore.QObject):
         T[2,0] = x[6]
         T[2,1] = x[7]
         T[2,2] = 1.
-        print(f'T=\n{T}')
+        if verbose:
+            print(f'T=\n{T}')
         return T

@@ -76,6 +76,18 @@ class MainWindow(QtWidgets.QMainWindow):
               event.modifiers() in (QtCore.Qt.KeyboardModifier.NoModifier, QtCore.Qt.KeyboardModifier.ShiftModifier)):
             # s or S solves for the transformation matrix and saves the warped image
             self.solveAndWarp()
+        elif (event.key() == QtCore.Qt.Key.Key_G and not event.isAutoRepeat() and
+              event.modifiers() in (QtCore.Qt.KeyboardModifier.NoModifier, QtCore.Qt.KeyboardModifier.ShiftModifier)):
+            # g or G toggles the grid lines through the marker targets
+            visible = not self.viewer.gridVisible()
+            self.viewer.setGridVisible(visible)
+            self.statusbar.showMessage(f"Grid lines {'on' if visible else 'off'}")
+        elif (event.key() == QtCore.Qt.Key.Key_E and not event.isAutoRepeat() and
+              event.modifiers() in (QtCore.Qt.KeyboardModifier.NoModifier, QtCore.Qt.KeyboardModifier.ShiftModifier)):
+            # e or E toggles the marker error arrows
+            visible = not self.viewer.errorsVisible()
+            self.viewer.setErrorsVisible(visible)
+            self.statusbar.showMessage(f"Error arrows {'on' if visible else 'off'}")
         elif ((event.key() == QtCore.Qt.Key.Key_Backspace) or (event.key() == QtCore.Qt.Key.Key_Delete )) and event.modifiers() == QtCore.Qt.KeyboardModifier.NoModifier:
             self.viewer.deleteSelection()
         else:
