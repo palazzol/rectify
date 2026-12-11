@@ -453,6 +453,20 @@ class ImageView(QGraphicsView):
         self._transform = T
         self._rebuildGridLines()
         self._rebuildErrorArrows()
+        # The cursor's grid coordinates change with the solution
+        self.updateCoordinates()
+
+    # Map an image point to target (grid) coordinates with the current
+    # solution. Returns None if there is no solution, or the point is
+    # beyond the horizon.
+    def toTarget(self, point: QtCore.QPointF) -> tuple[float, float] | None:
+        T = self._transform
+        if T is None:
+            return None
+        p = T @ [point.x(), point.y(), 1.0]
+        if p[2] <= 0:
+            return None
+        return float(p[0] / p[2]), float(p[1] / p[2])
 
     def errorsVisible(self) -> bool:
         return self._errorsVisible

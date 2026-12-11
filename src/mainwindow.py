@@ -49,6 +49,13 @@ class MainWindow(QtWidgets.QMainWindow):
         #layout.addWidget(self.buttonPin, 1, 1, 1, 1)
         #layout.addWidget(self.labelCoords, 1, 2, 1, 1)
         layout.addWidget(self.statusbar, 1, 2, 1, 1)
+
+        # Cursor position, on the right of the status bar.
+        # Permanent, so status messages don't cover it.
+        self.coordsLabel = QtWidgets.QLabel(self)
+        font = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont)
+        self.coordsLabel.setFont(font)  # fixed width, so the digits don't jitter
+        self.statusbar.addPermanentWidget(self.coordsLabel)
         layout.setColumnStretch(2, 2)
 
         self.setCentralWidget(widget)
@@ -209,11 +216,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def handleCoords(self, point: QtCore.QPointF) -> None:
         if not point.isNull():
-            #self.labelCoords.setText(f'{point.x()}, {point.y()}')
-            #self.statusbar.showMessage(f'Fractional Pixel Position: ({point.x():.6f}, {point.y():.6f})')
-            pass
+            # Grid coordinates when solved, otherwise the image position
+            if (target := self.viewer.toTarget(point)) is not None:
+                self.coordsLabel.setText(f'Grid X {target[0]:9.3f}  Y {target[1]:9.3f}')
+            else:
+                self.coordsLabel.setText(f'Image {point.x():7.1f}, {point.y():7.1f} px (not solved)')
         else:
-            #self.labelCoords.clear()
+            self.coordsLabel.clear()
             self.statusbar.clearMessage()
 
     def handleOpen(self) -> None:
